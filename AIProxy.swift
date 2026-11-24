@@ -386,7 +386,6 @@ struct MihomoClient: Sendable {
       "Proxy",
       "代理",
       "自动选择",
-      "GLOBAL",
     ]
 
     for name in preferredNames {
@@ -395,11 +394,12 @@ struct MihomoClient: Sendable {
       }
     }
 
-    if let match = map.first(where: { _, value in
-      value.all != nil && ["Selector", "Fallback", "URLTest"].contains(value.type ?? "")
+    if let match = map.sorted(by: { $0.key < $1.key }).first(where: { name, value in
+      name != "GLOBAL" && value.all != nil && value.type == "Selector"
     }) {
       return (match.key, match.value)
     }
+    if let global = map["GLOBAL"], global.all != nil { return ("GLOBAL", global) }
     throw ControllerError.missingGroup(configuration.groupName)
   }
 
@@ -576,37 +576,17 @@ final class ProxyMonitor: ObservableObject {
   private var scanTask: Task<Void, Never>?
   private let historyURL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("vpn_autochange/service-tests-v2.jsonl")
 
-  struct VerifiedNode {
-    let name: String
-    let successes: Int
-    let total: Int
-  }
-
-  // Real Codex CLI requests completed on 2026-11-09 with gpt-6.1-sol.
-  static let verifiedNodes: [VerifiedNode] = [
-    VerifiedNode(name: "🇯🇵 日本标准 IEPL 专线 5", successes: 3, total: 3),
-    VerifiedNode(name: "🇯🇵 日本标准 IEPL 专线 2", successes: 2, total: 2),
-    VerifiedNode(name: "🇯🇵 日本标准 IEPL 专线 3", successes: 3, total: 3),
-    VerifiedNode(name: "🇺🇸 美国标准 IEPL 专线 2", successes: 3, total: 3),
-    VerifiedNode(name: "🇺🇸 美国标准 IEPL 专线 6", successes: 2, total: 2),
-    VerifiedNode(name: "🇺🇸 美国标准 IEPL 专线 8", successes: 3, total: 3),
-    VerifiedNode(name: "🇳🇱 荷兰标准 IEPL 专线 1", successes: 2, total: 2),
-    VerifiedNode(name: "🇳🇱 荷兰标准 IEPL 专线 2", successes: 3, total: 3),
-    VerifiedNode(name: "🇩🇪 德国标准 IEPL 专线 1", successes: 2, total: 2),
-    VerifiedNode(name: "🇭🇺 匈牙利标准 IEPL 专线 1", successes: 2, total: 2),
-  ]
-
   private func rebuildPool() {
-    let latest = Dictionary(grouping: samples, by: \.name)
-    pool = Self.verifiedNodes.compactMap { node in
-      guard availableNames.contains(node.name) else { return nil }
-      return PoolNode(
-        name: node.name,
-        successes: node.successes,
-        total: node.total,
-        delay: latest[node.name]?.last?.delay
-      )
-    }
+    pool = Dictionary(grouping: samples, by: \.name).compactMap { name, rows in
+      guard availableNames.contains(name) else { return nil }
+      let successes = rows.compactMap(\.delay)
+      guard !successes.isEmpty else { return nil }
+      return PoolNode(name: name, successes: successes.count, total: rows.count, delay: rows.last?.delay)
+    }.sorted {
+      if $0.rate != $1.rate { return $0.rate > $1.rate }
+      if $0.total != $1.total { return $0.total > $1.total }
+      return ($0.delay ?? Int.max, $0.name) < ($1.delay ?? Int.max, $1.name)
+    }.prefix(10).map { $0 }
   }
 
   func scanAll() async {
@@ -891,7 +871,7 @@ final class ProxyMonitor: ObservableObject {
         succeeded: false
       )
       health = .warning
-      statusMessage = "实测节点池暂不可用，等待下一轮检测"
+      statusMessage = "网络探测节点池暂不可用，等待下一轮检测"
 
     }
   }
@@ -973,26 +953,14 @@ final class ProxyMonitor: ObservableObject {
     excluding current: String?,
     client: MihomoClient
   ) async throws -> (name: String, delay: Int, isBackup: Bool) {
-    let tiers = [
-      Array(Self.verifiedNodes.prefix(3)),
-      Array(Self.verifiedNodes.dropFirst(3).prefix(3)),
-      Array(Self.verifiedNodes.dropFirst(6)),
-    ]
-    for (index, nodes) in tiers.enumerated() {
-      let names = Set(nodes.map(\.name))
-      do {
-        let best = try await bestCandidate(
-          from: all,
-          excluding: current,
-          client: client,
-          allowedNodeNames: names
-        )
-        return (best.name, best.delay, index > 0)
-      } catch ControllerError.noHealthyNode {
-        continue
-      }
-    }
-    throw ControllerError.noHealthyNode
+    let names = Set(pool.map(\.name))
+    let best = try await bestCandidate(
+      from: all,
+      excluding: current,
+      client: client,
+      allowedNodeNames: names
+    )
+    return (best.name, best.delay, false)
   }
 
   private func requestNotificationPermission() {
@@ -1183,11 +1151,11 @@ struct ContentView: View {
   private var stablePoolSummary: some View {
     VStack(alignment: .leading, spacing: 8) {
       HStack {
-        Text("Codex 实测节点池 · 双击切换").font(.headline)
+        Text("网络探测前十 · 双击切换").font(.headline)
         Spacer()
         Button("全量测试") { Task { await monitor.scanAll() } }.disabled(monitor.isScanning)
       }
-      Text("2026-11-09 · gpt-6.1-sol 短对话实测；右侧延迟为最近网络探测").font(.caption).foregroundStyle(.secondary)
+      Text("历史网络探测成功率不代表 Codex 对话成功率").font(.caption).foregroundStyle(.secondary)
       Text(monitor.scanStatus).font(.caption).foregroundStyle(.secondary)
       ForEach(monitor.pool) { node in
         HStack {
@@ -1252,7 +1220,7 @@ struct ContentView: View {
 
       FlowStep(
         label: "自动切节点",
-        detail: "优先检测日本 5、2、3，再选当前可达的低延迟节点",
+        detail: "从当前订阅的网络探测前十中选择低延迟节点",
         accent: .blue
       )
 
@@ -1263,7 +1231,7 @@ struct ContentView: View {
 
       FlowStep(
         label: "主池全部失败",
-        detail: "依次检测美国 2、6、8，再检测其余实测节点",
+        detail: "等待下一轮全量检测后重新尝试",
         accent: .purple
       )
 
@@ -1273,7 +1241,7 @@ struct ContentView: View {
         .frame(maxWidth: .infinity)
 
       FlowStep(
-        label: "实测节点池全部失败",
+        label: "节点池全部失败",
         detail: "等待后续检测；节点恢复后重新尝试切换",
         accent: Color(red: 0.20, green: 0.82, blue: 0.48)
       )
