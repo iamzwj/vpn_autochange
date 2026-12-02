@@ -381,6 +381,7 @@ struct MihomoClient: Sendable {
 
     let preferredNames = [
       configuration.groupName,
+      "🚀 节点选择",
       "节点选择",
       "Proxies",
       "Proxy",
@@ -566,7 +567,7 @@ final class ProxyMonitor: ObservableObject {
   struct PoolNode: Identifiable {
     var id: String { name }
     let name: String; let successes: Int; let total: Int; let delay: Int?
-    var rate: Double { Double(successes) / Double(total) }
+    var rate: Double { total == 0 ? 0 : Double(successes) / Double(total) }
   }
   @Published var pool: [PoolNode] = []
   @Published var scanStatus = "等待全量测试"
@@ -576,8 +577,11 @@ final class ProxyMonitor: ObservableObject {
   private var scanTask: Task<Void, Never>?
   private let historyURL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("vpn_autochange/service-tests-v2.jsonl")
 
+  private let preferredPool = ["🇺🇸 美国 07O", "🇵🇭 菲律宾 01K", "🦥 懒人 02K", "🇺🇸 美国 02K", "🇸🇬 狮城 02K"]
+
   private func rebuildPool() {
-    pool = Dictionary(grouping: samples, by: \.name).compactMap { name, rows in
+    let preferred = preferredPool.filter { availableNames.contains($0) }
+    let ranked: [PoolNode] = Dictionary(grouping: samples, by: \.name).compactMap { name, rows in
       guard availableNames.contains(name) else { return nil }
       let successes = rows.compactMap(\.delay)
       guard !successes.isEmpty else { return nil }
@@ -586,7 +590,10 @@ final class ProxyMonitor: ObservableObject {
       if $0.rate != $1.rate { return $0.rate > $1.rate }
       if $0.total != $1.total { return $0.total > $1.total }
       return ($0.delay ?? Int.max, $0.name) < ($1.delay ?? Int.max, $1.name)
-    }.prefix(10).map { $0 }
+    }
+    let byName = Dictionary(uniqueKeysWithValues: ranked.map { ($0.name, $0) })
+    let pinned = preferred.map { byName[$0] ?? PoolNode(name: $0, successes: 0, total: 0, delay: nil) }
+    pool = pinned + ranked.filter { !preferred.contains($0.name) }.prefix(10 - pinned.count)
   }
 
   func scanAll() async {
@@ -597,6 +604,7 @@ final class ProxyMonitor: ObservableObject {
     do {
       let names = try await client.nodeNames()
       availableNames = Set(names)
+      rebuildPool()
       for start in stride(from: 0, to: names.count, by: 45) {
         let batch = Array(names[start..<min(start + 45, names.count)])
         let results = await withTaskGroup(of: Sample.self, returning: [Sample].self) { group in
@@ -953,14 +961,18 @@ final class ProxyMonitor: ObservableObject {
     excluding current: String?,
     client: MihomoClient
   ) async throws -> (name: String, delay: Int, isBackup: Bool) {
-    let names = Set(pool.map(\.name))
+    let priority = Set(preferredPool)
+    if let best = try? await bestCandidate(from: all, excluding: current, client: client, allowedNodeNames: priority) {
+      return (best.name, best.delay, false)
+    }
+    let names = Set(pool.map(\.name)).subtracting(priority)
     let best = try await bestCandidate(
       from: all,
       excluding: current,
       client: client,
       allowedNodeNames: names
     )
-    return (best.name, best.delay, false)
+    return (best.name, best.delay, true)
   }
 
   private func requestNotificationPermission() {
@@ -1161,7 +1173,7 @@ struct ContentView: View {
         HStack {
           Text(node.name).lineLimit(1)
           Spacer()
-          Text(String(format: "%.1f%%", node.rate * 100))
+          Text(node.total == 0 ? "—" : String(format: "%.1f%%", node.rate * 100))
           Text("\(node.successes)/\(node.total)").foregroundStyle(.secondary)
           Text(node.delay.map { "\($0) ms" } ?? "失败")
         }
