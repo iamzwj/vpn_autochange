@@ -844,15 +844,24 @@ final class ProxyMonitor: ObservableObject {
 
     statusMessage = "连续失败 \(failureThreshold) 次，正在寻找其他稳定节点"
 
-    do {
-      let candidate = try await bestCandidateWithBackup(
-        from: group.all ?? [],
-        excluding: currentNode,
-        client: client
-      )
-      try await client.switchTo(candidate.name, in: groupName)
-      currentNode = candidate.name
-      try await client.verifyActiveRoute()
+    var remaining = (group.all ?? []).filter { $0 != failedNode }
+    while autoProtection, let candidate = try? await bestCandidateWithBackup(
+      from: remaining,
+      excluding: failedNode,
+      client: client
+    ) {
+      guard autoProtection else { break }
+      remaining.removeAll { $0 == candidate.name }
+      statusMessage = "正在验证候选节点：\(candidate.name)"
+      do {
+        try await client.switchTo(candidate.name, in: groupName)
+        currentNode = candidate.name
+        try await client.verifyActiveRoute()
+      } catch {
+        addReconnectRecord(from: failedNode, to: candidate.name, delay: candidate.delay, succeeded: false)
+        continue
+      }
+      lastHeartbeatSucceeded = true
       latency = candidate.delay
       consecutiveFailures = 0
       successfulChecks += 1
@@ -871,17 +880,20 @@ final class ProxyMonitor: ObservableObject {
         title: "节点切换已自动切换",
         body: "\(candidate.name) · \(candidate.delay) ms"
       )
-    } catch {
-      addReconnectRecord(
-        from: failedNode,
-        to: nil,
-        delay: nil,
-        succeeded: false
-      )
-      health = .warning
-      statusMessage = "网络探测节点池暂不可用，等待下一轮检测"
-
+      return
     }
+
+    // A switch can succeed before verification fails. Read back the selector
+    // even if a later controller operation returned an error.
+    if let selected = try? await client.group(), selected.name == groupName,
+       let node = selected.value.now {
+      currentNode = node
+    }
+    addReconnectRecord(from: failedNode, to: nil, delay: nil, succeeded: false)
+    health = .warning
+    statusMessage = autoProtection
+      ? "没有候选节点通过切换后校验，等待下一轮检测"
+      : "检测失败；自动保护已暂停"
   }
 
   private func addReconnectRecord(
